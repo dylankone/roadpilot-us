@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>RoadPilot Live Radar</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>
+  html, body, #map {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #0A0F1A;
+    color: #F1F5F9;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+  .hud-pill {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    z-index: 1000;
+    background: rgba(15, 23, 42, 0.90);
+    border: 1px solid #283548;
+    border-radius: 10px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #38BDF8;
+    pointer-events: none;
+  }
+  .legend-pill {
+    position: absolute;
+    bottom: 10px;
+    left: 10px;
+    z-index: 1000;
+    background: rgba(15, 23, 42, 0.90);
+    border: 1px solid #283548;
+    border-radius: 10px;
+    padding: 5px 9px;
+    font-size: 11px;
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    pointer-events: none;
+  }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
+  .leaflet-popup-content-wrapper, .leaflet-popup-tip {
+    background: #111827;
+    color: #F1F5F9;
+    border: 1px solid #283548;
+  }
+  .leaflet-popup-content { margin: 10px 12px; font-size: 12px; line-height: 1.4; }
+  #offline-msg {
+    display: none;
+    position: absolute;
+    inset: 0;
+    z-index: 900;
+    background: #0A0F1A;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 24px;
+    color: #94A3B8;
+    font-size: 14px;
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="radar-hud" class="hud-pill">NOAA NEXRAD • Loading...</div>
+<div class="legend-pill">
+  <span><span class="dot" style="background:#34D399"></span>Clear</span>
+  <span><span class="dot" style="background:#FBBF24"></span>Mod</span>
+  <span><span class="dot" style="background:#F87171"></span>Storm</span>
+  <span><span class="dot" style="background:#A78BFA"></span>Stop</span>
+  <span><span class="dot" style="background:#E879F9"></span>Cam</span>
+  <span><span class="dot" style="background:#EF4444"></span>Closed</span>
+  <span><span class="dot" style="background:#FF5722"></span>Radar</span>
+</div>
+<div id="offline-msg">Map tiles unavailable offline. Use the Checkpoint List toggle above to review your cached storm &amp; stop timeline.</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+(function() {
+  const hud = document.getElementById("radar-hud");
+  const offlineMsg = document.getElementById("offline-msg");
+
+  if (typeof L === "undefined") {
+    offlineMsg.style.display = "flex";
+    hud.textContent = "RADAR: Offline";
+    return;
+  }
+
+  const map = L.map("map", {
+    zoomControl: false,
+    attributionControl: false,
+  }).setView([41.6, -90.5], 6);
+
+  L.control.zoom({ position: "bottomright" }).addTo(map);
+
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+    maxZoom: 18,
+    subdomains: "abcd",
+  }).addTo(map);
+
+  const routeLayer = L.layerGroup().addTo(map);
+  const alertLayer = L.layerGroup().addTo(map);
+  const stopLayer = L.layerGroup().addTo(map);
+  const fuelLayer = L.layerGroup().addTo(map);
+  const cameraLayer = L.layerGroup().addTo(map);
+  const incidentLayer = L.layerGroup().addTo(map);
+  const checkpointLayer = L.layerGroup().addTo(map);
+  const radarAlertLayer = L.layerGroup().addTo(map);
+  const gpsLayer = L.layerGroup().addTo(map);
+
+  // Primary: 10 live NOAA US NEXRAD 5-min Doppler frames (-45m -> LIVE)
+  const nexradSteps = [
+    { layer: "nexrad-n0q-900913-m45m", label: "-45 min" },
+    { layer: "nexrad-n0q-900913-m40m", label: "-40 min" },
+    { layer: "nexrad-n0q-900913-m35m", label: "-35 min" },
+    { layer: "nexrad-n0q-900913-m30m", label: "-30 min" },
+    { layer: "nexrad-n0q-900913-m25m", label: "-25 min" },
+    { layer: "nexrad-n0q-900913-m20m", label: "-20 min" },
+    { layer: "nexrad-n0q-900913-m15m", label: "-15 min" },
+    { layer: "nexrad-n0q-900913-m10m", label: "-10 min" },
+    { layer: "nexrad-n0q-900913-m05m", label: "-5 min" },
+    { layer: "nexrad-n0q-900913", label: "LIVE" },
+  ];
+
+  let radarSource = "nexrad";
+  let radarFrames = [];
+  let radarLayers = [];
+  let activeFrameIdx = 9;
+  let radarVisible = true;
+  let playTimer = null;
+  let tilesLoadedCount = 0;
+  let tileErrorCount = 0;
+  let lastRouteKey = "";
+  let lastPayload = null;
+
+  function buildNexradLayers() {
+    const cacheBust = Math.floor(Date.now() / 180000);
+    radarFrames = nexradSteps.map(s => ({ label: "NOAA NEXRAD • " + s.label }));
+    clearRadarLayers();
+    radarLayers = nexradSteps.map(s => {
+      const l = L.tileLayer(
+        "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/" + s.layer + "/{z}/{x}/{y}.png?v=" + cacheBust,
+        { opacity: 0.78, zIndex: 450, maxZoom: 18 }
+      );
+      l.on("tileload", () => {
+        tilesLoadedCount++;
+        updateHud();
+      });
+      l.on("tileerror", () => {
+        tileErrorCount++;
+        updateHud();
+      });
+      return l;
+    });
+    activeFrameIdx = radarFrames.length - 1;
+    showRadarFrame(activeFrameIdx);
+  }
+
+  function buildRainViewerLayers() {
+    hud.textContent = "RAINVIEWER • Fetching...";
+    fetch("https://api.rainviewer.com/public/weather-maps.json")
+      .then(r => r.json())
+      .then(data => {
+        const host = data.host || "https://tilecache.rainviewer.com";
+        const past = (data.radar && data.radar.past) ? data.radar.past.slice(-8) : [];
+        if (past.length === 0) {
+          radarSource = "nexrad";
+          buildNexradLayers();
+          return;
+        }
+        clearRadarLayers();
+        radarFrames = past.map(f => {
+          const d = new Date(f.time * 1000);
+          return { label: "RAINVIEWER • " + d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) };
+        });
+        radarLayers = past.map(f => {
+          const hasSize = /\/(256|512)$/.test(f.path || "");
+          const sizeSuffix = hasSize ? "" : "/256";
+          const url = host + f.path + sizeSuffix + "/{z}/{x}/{y}/2/1_1.png";
+          const l = L.tileLayer(url, { opacity: 0.75, zIndex: 450, maxNativeZoom: 7, maxZoom: 18 });
+          l.on("tileload", () => { tilesLoadedCount++; updateHud(); });
+          l.on("tileerror", () => { tileErrorCount++; updateHud(); });
+          return l;
+        });
+        activeFrameIdx = radarFrames.length - 1;
+        showRadarFrame(activeFrameIdx);
+      })
+      .catch(() => {
+        radarSource = "nexrad";
+        buildNexradLayers();
+      });
+  }
+
+  function clearRadarLayers() {
+    radarLayers.forEach(l => { if (map.hasLayer(l)) map.removeLayer(l); });
+    radarLayers = [];
+    tilesLoadedCount = 0;
+    tileErrorCount = 0;
+  }
+
+  function updateHud() {
+    if (!radarVisible) {
+      hud.textContent = "RADAR: Hidden";
+      return;
+    }
+    const frame = radarFrames[activeFrameIdx];
+    const base = frame ? frame.label : "RADAR LIVE";
+    const status = tilesLoadedCount > 0 ? " ✓" : (tileErrorCount > 3 ? " (Tile Err)" : "");
+    hud.textContent = base + status;
+  }
+
+  function showRadarFrame(idx) {
+    if (!radarVisible) {
+      radarLayers.forEach(l => { if (map.hasLayer(l)) map.removeLayer(l); });
+      updateHud();
+      return;
+    }
+    if (radarLayers.length === 0) return;
+    const clamped = ((idx % radarLayers.length) + radarLayers.length) % radarLayers.length;
+    radarLayers.forEach((l, i) => {
+      if (i === clamped) {
+        if (!map.hasLayer(l)) l.addTo(map);
+        l.setOpacity(0.78);
+      } else if (map.hasLayer(l)) {
+        map.removeLayer(l);
+      }
+    });
+    activeFrameIdx = clamped;
+    updateHud();
+  }
+
+  window.switchRadarSource = function(src) {
+    radarSource = (src === "rainviewer") ? "rainviewer" : "nexrad";
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
+    radarVisible = true;
+    if (radarSource === "rainviewer") {
+      buildRainViewerLayers();
+    } else {
+      buildNexradLayers();
+    }
+  };
+
+  window.toggleRadarPlay = function() {
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+      return false;
+    }
+    if (radarLayers.length > 1) {
+      radarVisible = true;
+      playTimer = setInterval(() => {
+        showRadarFrame(activeFrameIdx + 1);
+      }, 550);
+      return true;
+    }
+    return false;
+  };
+
+  window.stepRadar = function(delta) {
+    if (radarLayers.length > 0) {
+      radarVisible = true;
+      showRadarFrame(activeFrameIdx + delta);
+    }
+  };
+
+  window.setRadarVisible = function(visible) {
+    radarVisible = !!visible;
+    if (!radarVisible && playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
+    showRadarFrame(activeFrameIdx);
+  };
+
+  window.recenterGps = function() {
+    if (lastPayload && lastPayload.gps) {
+      map.setView([lastPayload.gps.lat, lastPayload.gps.lon], 7, { animate: true });
+    }
+  };
+
+  window.fitRoute = function() {
+    if (lastPayload && lastPayload.polyline && lastPayload.polyline.length >= 2) {
+      const bounds = L.latLngBounds(lastPayload.polyline.map(p => [p[0], p[1]]));
+      map.fitBounds(bounds, { padding: [26, 26] });
+    }
+  };
+
+  window.updateRoadPilotMap = function(payload) {
+    if (!payload) return;
+    lastPayload = payload;
+    map.invalidateSize();
+
+    routeLayer.clearLayers();
+    alertLayer.clearLayers();
+    stopLayer.clearLayers();
+    fuelLayer.clearLayers();
+    cameraLayer.clearLayers();
+    incidentLayer.clearLayers();
+    checkpointLayer.clearLayers();
+    radarAlertLayer.clearLayers();
+    gpsLayer.clearLayers();
+
+    if (payload.polyline && payload.polyline.length >= 2) {
+      const latlngs = payload.polyline.map(p => [p[0], p[1]]);
+      const dash = payload.isFreeDrive ? "8, 8" : null;
+      L.polyline(latlngs, { color: "#0284C7", weight: 8, opacity: 0.28, dashArray: dash }).addTo(routeLayer);
+      L.polyline(latlngs, { color: "#38BDF8", weight: 4, opacity: 0.92, dashArray: dash }).addTo(routeLayer);
+
+      const routeKey = payload.routeKey || (latlngs.length + ":" + latlngs[0][0]);
+      if (routeKey !== lastRouteKey) {
+        lastRouteKey = routeKey;
+        map.fitBounds(L.latLngBounds(latlngs), { padding: [26, 26] });
+      }
+    } else if (payload.gps && payload.routeKey && payload.routeKey !== lastRouteKey) {
+      lastRouteKey = payload.routeKey;
+      map.setView([payload.gps.lat, payload.gps.lon], 7);
+    }
+
+    if (payload.alerts) {
+      payload.alerts.forEach(a => {
+        L.circle([a.lat, a.lon], {
+          radius: 52000,
+          color: "#F87171",
+          weight: 1.5,
+          dashArray: "5, 5",
+          fillColor: "#F87171",
+          fillOpacity: 0.14,
+        }).bindPopup("<b>" + a.event + "</b><br/>" + a.headline).addTo(alertLayer);
+      });
+    }
+
+    if (payload.checkpoints) {
+      payload.checkpoints.forEach(cp => {
+        const color = cp.severity >= 60 ? "#F87171" : (cp.severity >= 30 ? "#FBBF24" : "#34D399");
+        const radius = cp.severity >= 60 ? 7.5 : 5.5;
+        const marker = L.circleMarker([cp.lat, cp.lon], {
+          radius: radius,
+          color: "#0A0F1A",
+          weight: 2,
+          fillColor: color,
+          fillOpacity: 0.95,
+        });
+        const metroLine = cp.metro ? "<br/><b>Metro:</b> " + cp.metro : "";
+        const tagsLine = cp.tags ? "<br/>" + cp.tags : "";
+        marker.bindPopup(
+          "<b>Mile " + cp.mile + "</b> • " + cp.eta +
+          "<br/>Risk: <b>" + cp.severity + "/100</b>" +
+          "<br/>Temp " + cp.tempF + "°F • Gust " + cp.gustMph + " mph" +
+          metroLine + tagsLine
+        );
+        marker.addTo(checkpointLayer);
+      });
+    }
+
+    if (payload.stops) {
+      payload.stops.forEach(s => {
+        const isRec = !!s.recommended;
+        if (isRec) {
+          L.circleMarker([s.lat, s.lon], {
+            radius: 13,
+            color: "#34D399",
+            weight: 2.5,
+            fillColor: "#34D399",
+            fillOpacity: 0.22,
+          }).addTo(stopLayer);
+        }
+        L.circleMarker([s.lat, s.lon], {
+          radius: isRec ? 7.5 : 5.5,
+          color: "#FFFFFF",
+          weight: isRec ? 2.5 : 1.5,
+          fillColor: isRec ? "#34D399" : "#A78BFA",
+          fillOpacity: 0.98,
+        }).bindPopup(
+          (isRec ? "<b>★ RECOMMENDED PULL-OFF</b><br/>" : "") +
+          "<b>" + s.name + "</b> (" + s.aheadMiles + " mi ahead)<br/>" +
+          s.ruleSummary
+        ).addTo(stopLayer);
+      });
+    }
+
+    if (payload.fuelStations) {
+      payload.fuelStations.forEach(f => {
+        L.circleMarker([f.lat, f.lon], {
+          radius: 4.5,
+          color: "#0A0F1A",
+          weight: 1.5,
+          fillColor: "#FACC15",
+          fillOpacity: 0.92,
+        }).bindPopup(
+          "<b>⛽ " + f.name + "</b> (" + f.distMi + " mi)<br/>" +
+          "Reg $" + f.reg.toFixed(2) + " • Diesel $" + f.diesel.toFixed(2) + " (" + f.note + ")"
+        ).addTo(fuelLayer);
+      });
+    }
+
+    if (payload.cameras) {
+      payload.cameras.forEach(c => {
+        L.circleMarker([c.lat, c.lon], {
+          radius: 5,
+          color: "#FFFFFF",
+          weight: 1.5,
+          fillColor: "#E879F9",
+          fillOpacity: 0.92,
+        }).bindPopup("<b>📷 " + c.type + "</b><br/>Op: " + c.operator + " (" + c.distMi + " mi)").addTo(cameraLayer);
+      });
+    }
+
+    if (payload.incidents) {
+      payload.incidents.forEach(inc => {
+        const col = inc.closed ? "#EF4444" : "#FB923C";
+        L.circleMarker([inc.lat, inc.lon], {
+          radius: inc.closed ? 8 : 6,
+          color: "#FFFFFF",
+          weight: 2,
+          fillColor: col,
+          fillOpacity: 0.96,
+        }).bindPopup(
+          "<b>🚧 " + (inc.closed ? "ROAD CLOSED" : inc.type) + " — " + inc.road + "</b> (" + inc.distMi + " mi)<br/>" +
+          inc.desc
+        ).addTo(incidentLayer);
+      });
+    }
+
+    if (payload.radarAlerts) {
+      payload.radarAlerts.forEach(r => {
+        L.circleMarker([r.lat, r.lon], {
+          radius: 13,
+          color: "#FF5722",
+          weight: 2,
+          fillColor: "#FF5722",
+          fillOpacity: 0.25,
+        }).addTo(radarAlertLayer);
+        L.circleMarker([r.lat, r.lon], {
+          radius: 6.5,
+          color: "#FFFFFF",
+          weight: 2,
+          fillColor: "#FF5722",
+          fillOpacity: 1.0,
+        }).bindPopup("<b>📡 " + r.band + " (" + r.source + ")</b><br/>" + r.message).addTo(radarAlertLayer);
+      });
+    }
+
+    if (payload.gps) {
+      L.circleMarker([payload.gps.lat, payload.gps.lon], {
+        radius: 12,
+        color: "#38BDF8",
+        weight: 2,
+        fillColor: "#38BDF8",
+        fillOpacity: 0.22,
+      }).addTo(gpsLayer);
+      L.circleMarker([payload.gps.lat, payload.gps.lon], {
+        radius: 6,
+        color: "#FFFFFF",
+        weight: 2,
+        fillColor: "#38BDF8",
+        fillOpacity: 1.0,
+      }).bindPopup("<b>Current Position</b><br/>" + payload.gps.speedMph + " mph " + payload.gps.heading).addTo(gpsLayer);
+    }
+  };
+
+  buildNexradLayers();
+  setTimeout(() => map.invalidateSize(), 200);
+  setInterval(() => {
+    if (!radarVisible) return;
+    const wasPlaying = !!playTimer;
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
+    if (radarSource === "rainviewer") {
+      buildRainViewerLayers();
+    } else {
+      buildNexradLayers();
+    }
+    if (wasPlaying) {
+      window.toggleRadarPlay();
+    }
+  }, 300000);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+/captures/
+/dist/
+*.apk
+*.aab
+*.jks
+*.keystore
+drive-release-ids.json
+.env
+*.env
